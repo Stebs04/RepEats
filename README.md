@@ -15,6 +15,62 @@
 
 ---
 
+## Indice
+
+- [1. Obiettivo del Progetto](#1-obiettivo-del-progetto)
+- [2. Architettura AI e Stack Tecnologico Dettagliato](#2-architettura-ai-e-stack-tecnologico-dettagliato)
+  - [2.1 Motore di Inferenza (LLM)](#21-motore-di-inferenza-llm)
+  - [2.2 Architettura RAG (Retrieval-Augmented Generation)](#22-architettura-rag-retrieval-augmented-generation)
+    - [2.2.1 Vector Database — LanceDB](#221-vector-database--lancedb)
+    - [2.2.2 Isolamento per Dominio](#222-isolamento-per-dominio)
+    - [2.2.3 Modello di Embedding e Reranker](#223-modello-di-embedding-e-reranker)
+    - [2.2.4 Pipeline di Ingestion e Idempotenza](#224-pipeline-di-ingestion-e-idempotenza)
+    - [2.2.5 RAG "classico" senza tool](#225-rag-classico-senza-tool)
+  - [2.3 Difesa e Sicurezza (Guardrails)](#23-difesa-e-sicurezza-guardrails)
+    - [2.3.1 Prompt Injection Guardrail](#231-prompt-injection-guardrail)
+    - [2.3.2 Separazione Istruzioni/Dati (anti-injection strutturale)](#232-separazione-istruzionidati-anti-injection-strutturale)
+    - [2.3.3 Guardrail Off-Topic (rifiuto domande fuori ambito)](#233-guardrail-off-topic-rifiuto-domande-fuori-ambito)
+  - [2.4 Rete di Sicurezza Anti-Hallucination (Coach)](#24-rete-di-sicurezza-anti-hallucination-coach)
+  - [2.5 Human-in-the-Loop Ricerca Web (Nutrizionista)](#25-human-in-the-loop-ricerca-web-nutrizionista)
+  - [2.6 Ottimizzazione dei Token (limite TPM Groq)](#26-ottimizzazione-dei-token-limite-tpm-groq)
+- [3. Il Team di Agenti (Framework Agno)](#3-il-team-di-agenti-framework-agno)
+  - [3.1 Orchestratore (Il Router)](#31-orchestratore-il-router)
+  - [3.2 Fitness Agent — Coach (Personal Trainer)](#32-fitness-agent--coach-personal-trainer)
+  - [3.3 Nutritionist Agent](#33-nutritionist-agent)
+  - [3.4 Pipeline di Analisi Pasto da Immagine (`POST /api/chat/vision`)](#34-pipeline-di-analisi-pasto-da-immagine-post-apichatvision)
+  - [3.5 Ricerca Ricette Online (Nutrizionista)](#35-ricerca-ricette-online-nutrizionista)
+- [4. Architettura Software](#4-architettura-software)
+  - [4.1 Stack Tecnologico Completo](#41-stack-tecnologico-completo)
+  - [4.2 Database (SQLite + SQLAlchemy)](#42-database-sqlite--sqlalchemy)
+  - [4.3 Autenticazione (JWT)](#43-autenticazione-jwt)
+  - [4.4 Migrazioni Schema (Alembic)](#44-migrazioni-schema-alembic)
+  - [4.5 Comunicazione Frontend-Backend (SSE)](#45-comunicazione-frontend-backend-sse)
+- [5. Test e Valutazione (Evals)](#5-test-e-valutazione-evals)
+  - [5.1 Suite di Valutazione — `evals.py` (LLM-as-a-Judge)](#51-suite-di-valutazione--evalspy-llm-as-a-judge)
+  - [5.2 Aggiungere casi di test](#52-aggiungere-casi-di-test)
+- [6. Guida all'Avvio](#6-guida-allavvio)
+  - [Prerequisiti](#prerequisiti)
+  - [Configurazione Iniziale — il file `.env` (obbligatorio)](#configurazione-iniziale--il-file-env-obbligatorio)
+  - [Setup del database](#setup-del-database)
+  - [Avvio](#avvio)
+- [7. Cosa Aspettarsi al Primo Avvio](#7-cosa-aspettarsi-al-primo-avvio)
+- [8. Troubleshooting](#8-troubleshooting)
+  - [8.1 Conflitto Vision + Tool + Structured Output (Groq)](#81-conflitto-vision--tool--structured-output-groq)
+  - [8.2 Barcode non letto dalla foto](#82-barcode-non-letto-dalla-foto)
+- [9. Suddivisione del Lavoro](#9-suddivisione-del-lavoro)
+- [10. Utilizzo di Strumenti AI](#10-utilizzo-di-strumenti-ai)
+- [11. Anteprima dell'Applicazione (Screenshot)](#11-anteprima-dellapplicazione-screenshot)
+  - [11.1 Autenticazione (Registrazione e Login)](#111-autenticazione-registrazione-e-login)
+  - [11.2 Onboarding — Completamento del Profilo Iniziale](#112-onboarding--completamento-del-profilo-iniziale)
+  - [11.3 Dashboard Home — Monitoraggio Calorie e Pasti](#113-dashboard-home--monitoraggio-calorie-e-pasti)
+  - [11.4 Profilo Utente — Gestione Dati, Allergie e Preferenze](#114-profilo-utente--gestione-dati-allergie-e-preferenze)
+  - [11.5 Sezione Nutrition — Chat Nutrizionista e Scanner Alimenti](#115-sezione-nutrition--chat-nutrizionista-e-scanner-alimenti)
+    - [Scanner Alimenti (Barcode OpenFoodFacts e Vision AI)](#scanner-alimenti-barcode-openfoodfacts-e-vision-ai)
+    - [Chat Nutrizionista (RAG e Human-in-the-Loop Ricerca Web)](#chat-nutrizionista-rag-e-human-in-the-loop-ricerca-web)
+  - [11.6 Sezione Coach — Lumina Coach e Gestione Schede](#116-sezione-coach--lumina-coach-e-gestione-schede)
+
+---
+
 ## 1. Obiettivo del Progetto
 
 RepEats è un'applicazione web basata su un sistema multi-agente che funge da **assistente personale per fitness e nutrizione**. L'utente crea schede di allenamento personalizzate tramite un **Personal Trainer AI** (Coach), riceve feedback nutrizionali smart da un **Nutrizionista AI** — via chat discorsiva, riconoscimento immagini dei pasti e lettura barcode — e gestisce il proprio profilo biometrico.
