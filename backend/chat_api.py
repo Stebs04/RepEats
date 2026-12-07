@@ -134,10 +134,13 @@ def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-# Lista di affermazioni che valgono come conferma esplicita di salvataggio (Fase 2).
-_SAVE_AFFERM = ("si", "sì", "ok", "okay", "va bene", "perfetto", "salva", "salvala",
-                "certo", "confermo", "d'accordo", "daccordo", "procedi", "vai",
-                "memorizza", "yes", "sisi")
+# Lista di affermazioni e comandi espliciti che valgono come conferma di salvataggio (Fase 2).
+_SAVE_AFFERM = ("si", "sì", "ok", "okay", "va bene", "perfetto", "salva", "salvala", "salvale",
+                "aggiungi", "aggiungila", "aggiungile", "inserisci", "inseriscila", "inseriscile",
+                "metti", "mettila", "mettile", "certo", "confermo", "d'accordo", "daccordo",
+                "procedi", "vai", "memorizza", "yes", "sisi")
+
+_SEARCH_AFFERM = _SAVE_AFFERM + ("cerca", "cercale", "cercane", "cercami", "trova", "trovamele")
 
 
 def _is_save_confirmation(user_message: str, prev_assistant: str) -> bool:
@@ -154,7 +157,7 @@ def _is_save_confirmation(user_message: str, prev_assistant: str) -> bool:
     msg = re.sub(r'^\s*al(?:la)?\s+coach\s*:?\s*', '', user_message.strip(), flags=re.IGNORECASE)
     um = re.sub(r'[^\w\s]', '', msg.lower()).strip()
     is_afferm = any(um == a or um.startswith(a + " ") for a in _SAVE_AFFERM)
-    is_proposal = any(k in prev_assistant.lower() for k in ["salv", "profil", "memorizz", "scheda", "vuoi"])
+    is_proposal = any(k in prev_assistant.lower() for k in ["salv", "profil", "memorizz", "scheda", "vuoi", "piano", "eserciz"])
     return is_afferm and is_proposal
 
 
@@ -174,7 +177,7 @@ def _is_search_confirmation(user_message: str, prev_assistant: str) -> bool:
     Author: Stefano Bellan (20054330)
     """
     um = re.sub(r'[^\w\s]', '', user_message.lower()).strip()
-    is_afferm = any(um == a or um.startswith(a + " ") for a in _SAVE_AFFERM)
+    is_afferm = any(um == a or um.startswith(a + " ") for a in _SEARCH_AFFERM)
     asked = "cerchi online" in prev_assistant.lower()
     return is_afferm and asked
 
@@ -335,17 +338,24 @@ def send_chat_message(request: ChatMessageRequest, current_user: int = Depends(g
         plan_md = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
         if not plan_md.strip():
             return False
+        # Usiamo openai/gpt-oss-20b (bucket TPM separato da openai/gpt-oss-120b e nessun
+        # tetto OTPM da 1000) per non esaurire gli 8k TPM subito dopo la Fase 1.
         extractor = Agent(
-            model=GroqModel(id="llama-3.3-70b-versatile", max_tokens=2000, temperature=0),
+            model=GroqModel(id="openai/gpt-oss-20b", max_tokens=2500, temperature=0, request_params={"reasoning_effort": "low"}),
             instructions=[
                 "Sei un convertitore. Trasforma la scheda di allenamento qui sotto in un array JSON.",
                 "Rispondi ESCLUSIVAMENTE con JSON valido: niente testo, niente spiegazioni, niente ``` .",
                 "Formato: [{\"name\": \"<nome giorno o scheda>\", \"exercises\": [{\"name\": \"<esercizio reale, es. Bench Press>\", \"muscle_group\": \"<gruppo>\", \"sets\": 3, \"reps\": \"10-12\", \"rest_time\": \"90s\"}]}]",
-                "Una scheda singola = array di UN solo elemento. Includi TUTTI gli esercizi mostrati. NON usare i gruppi muscolari come nomi di esercizi. Salta i giorni di riposo.",
+                "Una scheda singola = array di UN solo elemento. Se la richiesta utente specifica un solo giorno/scheda (es. 'aggiungi Venerdì'), estrai SOLO quel giorno; altrimenti includi tutti i giorni/esercizi mostrati. Per i circuiti usa sets=3 (intero) e reps come stringa (es. '30s'). NON usare i gruppi muscolari come nomi di esercizi. Salta i giorni di riposo.",
             ],
             markdown=False,
         )
-        resp = extractor.run(plan_md, stream=False)
+        try:
+            extractor_input = f"Richiesta conferma utente: {request.message}\n\nProposta da convertire:\n{plan_md}"
+            resp = extractor.run(extractor_input, stream=False)
+        except Exception as e:
+            print(f"[chat_api] extractor fallito: {e}")
+            return False
         raw = getattr(resp, "content", None) or str(resp)
         try:
             plans = _parse_exercises(raw)
@@ -357,6 +367,15 @@ def send_chat_message(request: ChatMessageRequest, current_user: int = Depends(g
         for p in plans:
             if not isinstance(p, dict) or not isinstance(p.get("exercises"), list) or not p["exercises"]:
                 return False
+            # Normalizziamo i tipi per evitare errori SQLAlchemy sulla colonna Integer 'sets'
+            for ex in p["exercises"]:
+                try:
+                    ex["sets"] = int(ex.get("sets") or 3)
+                except (TypeError, ValueError):
+                    m_sets = re.search(r'\d+', str(ex.get("sets", "")))
+                    ex["sets"] = int(m_sets.group()) if m_sets else 3
+                ex["reps"] = str(ex.get("reps") or "10")
+                ex["rest_time"] = str(ex.get("rest_time") or "60s")
         try:
             if is_modifica:
                 for p in plans:
@@ -552,7 +571,7 @@ async def analyze_food_image(
         # Deleghiamo a un worker separato il mapping dal discorso naturale
         # alla struttura JSON stretta validata contro il nostro schema Pydantic.
         agente_parser = Agent(
-            model=GeminiModel(id="gemini-3.5-flash"),
+            model=GeminiModel(id="gemini-3.5-flash-lite"),
             description="Converti dati nutrizionali in JSON strutturato.",
             instructions=[
                 "Sei un parser di dati nutrizionali. Ricevi un testo con informazioni su un alimento e devi estrarne i dati in formato JSON.",

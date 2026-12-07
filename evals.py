@@ -41,7 +41,7 @@ DATASET_PATH = os.path.join(ROOT, "eval_dataset.json")
 
 # Modello usato dal giudice. Lo stesso già in uso dagli agenti del progetto:
 # è garantito valido sull'account Groq configurato.
-JUDGE_MODEL = os.getenv("JUDGE_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+JUDGE_MODEL = os.getenv("JUDGE_MODEL", "openai/gpt-oss-120b")
 
 # Valori di default per il contesto utente richiesto dall'orchestratore.
 # Le singole conversazioni possono sovrascrivere `user_data` (es. workout_duration).

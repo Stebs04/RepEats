@@ -21,7 +21,7 @@ RepEats è un'applicazione web basata su un sistema multi-agente che funge da **
 
 L'architettura si fonda su tre principi cardine:
 
-1. **Bassa latenza**: inferenza su Groq (LPU) — `llama-3.3-70b-versatile` per la chat testuale — e Google Gemini (`gemini-3.5-flash`) per vision e parsing, con embedding locali (MiniLM) senza chiamate di rete.
+1. **Bassa latenza**: inferenza su Groq (LPU) — `openai/gpt-oss-120b` per la chat testuale — e Google Gemini (`gemini-3.5-flash-lite`) per vision e parsing, con embedding locali (MiniLM) senza chiamate di rete.
 2. **Prevenzione delle allucinazioni**: RAG isolato per dominio (ogni agente vede solo i propri documenti) e una **rete di sicurezza deterministica** che verifica lo stato del database invece di fidarsi del testo generato dall'LLM.
 3. **Isolamento dei task**: routing strutturale — nel team è presente **solo** l'agente della pagina corrente, rendendo impossibile un instradamento errato da parte dell'LLM.
 
@@ -33,9 +33,9 @@ L'architettura si fonda su tre principi cardine:
 
 | Componente | Modello | Provider | Motivazione |
 |---|---|---|---|
-| **Orchestratore** | `llama-3.3-70b-versatile` (`max_tokens=150`, `temperature=0.1`) | Groq | Router silenzioso: deve solo delegare al membro corretto, non generare testo. Il cap a 150 token e la temperatura bassa ne tagliano l'output verboso (vedi §2.6). |
-| **Coach, Nutrizionista (chat)** | `llama-3.3-70b-versatile` (`max_tokens=800`, `temperature=0.3`) | Groq | Chat testuale con function calling: 70b invoca i tool in modo affidabile, mentre Scout genera spesso `tool_use_failed` (400) sulle chiamate a funzione (es. ricerca ricette online, salvataggio scheda). Nessuna vision su questo percorso, quindi la multimodalità di Scout non serve. Cap a 800 token per contenere il consumo mantenendo spazio a scheda/ricetta. |
-| **Vision, Parser** | `gemini-3.5-flash` | Google | Gemini 3.5 Flash è multimodale nativo (vision) e multilingue: copre l'analisi immagini dei pasti e il parsing strutturato che il modello di chat, privo di vision, non può gestire. |
+| **Orchestratore** | `openai/gpt-oss-120b` (`max_tokens=400`, `temperature=0.1`, `reasoning_effort="low"`) | Groq | Router silenzioso: deve solo delegare al membro corretto, non generare testo. Il cap a 400 token con `reasoning_effort="low"` e temperatura bassa contiene i token di ragionamento lasciando margine alla tool call di delega (vedi §2.6). |
+| **Coach, Nutrizionista (chat)** | `openai/gpt-oss-120b` (`max_tokens=2200` / `1800`, `temperature=0.3`, `reasoning_effort="low"`) | Groq | Chat testuale con function calling: `openai/gpt-oss-120b` (che sostituisce il deprecato `llama-3.3-70b-versatile`) invoca i tool in modo affidabile. Nessuna vision su questo percorso; cap a 2200/1800 token con `reasoning_effort="low"` per evitare il troncamento dei piani settimanali e delle ricette. Per l'estrattore JSON deterministico delle schede si usa `openai/gpt-oss-20b` su bucket TPM separato. |
+| **Vision, Parser** | `gemini-3.5-flash-lite` | Google | Gemini 3.5 Flash-Lite è multimodale nativo (vision) e multilingue: copre l'analisi immagini dei pasti e il parsing strutturato che il modello di chat, privo di vision, non può gestire. |
 
 Il modello testuale è iniettato tramite il wrapper `agno.models.groq.Groq`, mentre vision e parser usano `agno.models.google.Gemini`. Il numero di run per messaggio varia per flusso: la chat è single-run (con un eventuale run di *salvataggio* in Fase 2 per il Coach, vedi §2.4), mentre l'analisi di un pasto da immagine è un pipeline a due/tre stadi (§3.4).
 
@@ -154,8 +154,8 @@ Così il default è conservativo (nessuna chiamata di rete non richiesta) e la r
 
 Il limite *tokens-per-minute* di Groq è la risorsa più scarsa del sistema: superarlo genera `413 Request too large` o `429 rate_limit`. Il consumo è tenuto sotto controllo su **quattro leve**, senza toccare l'architettura Team (requisito accademico):
 
-1. **Orchestratore silenzioso** — l'istruzione impone al router *"You are a silent router… ONLY output the tool call"* e il modello è istanziato con `max_tokens=150`, `temperature=0.1`: il leader delega senza rigenerare o commentare la risposta del membro, tagliando i token spesi in preamboli di routing.
-2. **Cap rigido su `max_tokens`** — Coach e Nutrizionista girano con `max_tokens=800` (`temperature=0.3`): abbastanza per una scheda o una proposta di ricetta, ma con un tetto duro che impedisce risposte fuori scala.
+1. **Orchestratore silenzioso** — l'istruzione impone al router *"You are a silent router… ONLY output the tool call"* e il modello è istanziato con `max_tokens=400`, `temperature=0.1`, `reasoning_effort="low"`: il leader delega senza rigenerare o commentare la risposta del membro, tagliando i token spesi in preamboli di routing.
+2. **Cap rigido su `max_tokens`** — Coach e Nutrizionista girano con `max_tokens=2200` / `1800` (`temperature=0.3`, `reasoning_effort="low"`): abbastanza per un piano settimanale completo o una proposta di ricetta senza troncamenti, ma con un tetto duro che impedisce risposte fuori scala.
 3. **System prompt compressi** — le istruzioni degli agenti sono condensate (fluff e ridondanze rimosse) mantenendo intatti guardrail anti-injection, limiti di competenza, vincolo temporale e regole di salvataggio. Meno token statici iniettati ad ogni turno.
 4. **Finestra di contesto ridotta** — in `backend/chat_api.py`, `_trim_history_for_context` tiene al massimo **`_MAX_CTX_MSGS = 3`** messaggi recenti e forza lo scarto dei più vecchi finché la stima payload + overhead rientra nel budget **`_TOKEN_BUDGET = 5000`**. La cronologia piena resta disponibile solo alla logica deterministica del Coach (recupero schede in Fase 2), non al payload LLM.
 
@@ -168,7 +168,7 @@ L'orchestrazione vive in `src/orchestrator.py`. Il **Team Agno opera in `TeamMod
 ### 3.1 Orchestratore (Il Router)
 
 * **Modalità:** `TeamMode.route` con streaming abilitato.
-* **Router silenzioso (ottimizzazione token):** il modello (`llama-3.3-70b-versatile`) è istanziato con `max_tokens=150` e `temperature=0.1`, con l'istruzione esplicita di limitarsi a delegare al membro corretto senza produrre testo, ragionamento o preamboli (vedi §2.6). Non modifica né commenta la risposta del membro instradato.
+* **Router silenzioso (ottimizzazione token):** il modello (`openai/gpt-oss-120b`) è istanziato con `max_tokens=400`, `temperature=0.1` e `reasoning_effort="low"`, con l'istruzione esplicita di limitarsi a delegare al membro corretto senza produrre testo, ragionamento o preamboli (vedi §2.6). Non modifica né commenta la risposta del membro instradato.
 * **Routing strutturale:** la selezione del membro **non** è affidata alle istruzioni dell'LLM (che potrebbe ignorarle). In base alla pagina corrente (`chat_type`), nel team viene inserito **solo** l'agente competente — Coach sulla pagina *Coach*, Nutrizionista sulla pagina *Nutrition* — rendendo *impossibile* un routing errato.
 * **Memoria Condivisa:** costruisce e inietta un contesto condiviso (`build_user_context`) contenente dati biometrici, intake calorico odierno vs. target, un'**analisi temporale dell'intake** (fascia oraria corrente e range di intake atteso, così il Coach non allarma l'utente se non è ancora sera) e la cronologia della conversazione.
 
@@ -214,7 +214,7 @@ Oltre alla knowledge base interna, il Nutrizionista conversazionale dispone del 
 * **Query robusta (`_build_web_query`):** i vincoli **numerici** (kcal, grammi, nomi dei macro) e le parole riempitive (articoli, preposizioni) vengono **rimossi** dalla query prima della ricerca — non matchano nessun titolo di ricetta — e si garantisce la parola *ricetta* per puntare a siti di cucina. È l'LLM, non il motore, a filtrare poi sui macro.
 * **Garanzia di ≥3 risultati — strategia a 3 livelli di fallback:** se la prima ricerca torna meno di 3 risultati, il tool **ritenta con query progressivamente più larghe**: (1) query base + GialloZafferano, (2) sole keyword + Cookist, (3) keyword essenziali + "ricetta facile" + FattoInCasaDaBenedetta. Ad ogni livello i risultati vengono uniti senza duplicati; la cascata si ferma appena si raggiungono ≥3 match.
 * **Output con link markdown pronti:** ogni risultato è formattato come `[Titolo](URL)` — un link markdown che l'LLM può copiare direttamente nella risposta. Risultati senza URL http valido vengono scartati. L'istruzione allegata impone esplicitamente all'agente di presentare ogni ricetta come titolo cliccabile.
-* **Motore di ricerca:** ricerca reale via endpoint HTML di DuckDuckGo (nessuna API key), con parsing tramite **BeautifulSoup** (fino a 8 risultati: titolo, link, snippet).
+* **Motore di ricerca:** ricerca reale via endpoint HTML di DuckDuckGo con fallback diretto sulla ricerca interna di GialloZafferano e Cookist (nessuna API key), tramite **BeautifulSoup** (fino a 5 risultati: titolo, link, snippet).
 * **Resilienza di rete:** le eccezioni HTTP sono gestite in modo silente e degradano in un messaggio che **impone all'LLM di proporre lui una ricetta completa** (mai rimandare l'utente a cercare da solo), senza sollevare eccezioni che interromperebbero la chat.
 
 > **Nota sullo scraping:** dipendendo dal markup HTML del motore di ricerca, il tool è per natura fragile a modifiche lato provider. Per un uso in produzione stabile è preferibile un servizio di ricerca dotato di API ufficiale.
@@ -234,7 +234,7 @@ Oltre alla knowledge base interna, il Nutrizionista conversazionale dispone del 
 | Vector Database | LanceDB (Hybrid Search) |
 | Framework Multi-Agent | Agno |
 | Embedding | SentenceTransformers (all-MiniLM-L6-v2) |
-| LLM | Groq (`llama-3.3-70b-versatile` chat), Google Gemini (`gemini-3.5-flash` vision/parser) |
+| LLM | Groq (`openai/gpt-oss-120b` chat), Google Gemini (`gemini-3.5-flash-lite` vision/parser) |
 | Barcode | zxing-cpp (primario) + OpenCV (fallback/pre-processing) |
 | Dati prodotti | OpenFoodFacts API |
 | Ricerca ricette online | DuckDuckGo (HTML) + BeautifulSoup |
@@ -411,6 +411,144 @@ Stefano si è occupato del **Nutrizionista**, Timothy del **Coach**; il resto de
 ## 10. Utilizzo di Strumenti AI
 
 Durante lo sviluppo abbiamo usato strumenti AI come supporto — in particolare **Antigravity** e **Claude Code** — sempre sotto la nostra supervisione diretta e con validazione critica di ogni output. Ci hanno assistito in: sviluppo UI/UX, ottimizzazione dei system prompt degli agenti, integrazione frontend-backend, refactoring di funzioni complesse, scelte architetturali e stesura della documentazione.
+
+---
+
+## 11. Anteprima dell'Applicazione (Screenshot)
+
+Raccolta delle schermate principali di **RepEats**, organizzate per flusso e azione utente.
+
+### 11.1 Autenticazione (Registrazione e Login)
+
+* **Registrazione nuovo account:** form di creazione profilo (`Username`, `Email`, `Password`).
+
+  ![Registrazione nuovo account](assets/screenshots/01_auth_registrazione.png)
+
+* **Validazione della password:** controllo dei requisiti minimi di sicurezza (almeno 8 caratteri, 1 maiuscola, 1 minuscola, 1 numero e 1 carattere speciale).
+
+  ![Validazione requisiti password](assets/screenshots/02_auth_validazione_password.png)
+
+* **Accesso (Login):** schermata di autenticazione con credenziali utente.
+
+  ![Schermata di login](assets/screenshots/03_auth_login.png)
+
+---
+
+### 11.2 Onboarding — Completamento del Profilo Iniziale
+
+Al primo accesso l'utente compila i parametri necessari al calcolo del fabbisogno calorico, dei macro target e delle preferenze di allenamento:
+
+* **Dati fisiologici e parametri iniziali:** inserimento di età, altezza, peso, sesso, livello di attività, obiettivo, peso desiderato e durata in settimane.
+
+  ![Onboarding dati fisiologici e obiettivo](assets/screenshots/04_onboarding_dati_fisiologici.png)
+
+* **Sezione obiettivo e allenamento:** configurazione della durata delle sessioni, del tipo di allenamento preferito e conferma finale (*Inizia Ora*).
+
+  ![Onboarding obiettivo e allenamento](assets/screenshots/05_onboarding_obiettivo_allenamento.png)
+
+* **Selezione tipo di allenamento preferito:** menu a tendina con le opzioni *Ipertrofia (Massa)*, *Forza (Powerlifting)*, *Resistenza (Cardio/Endurance)*, *HIIT (Brucia Grassi)* e *Calisthenics (Corpo Libero)*.
+
+  ![Selezione tipo di allenamento](assets/screenshots/06_onboarding_dropdown_tipo_allenamento.png)
+
+* **Selezione tipo obiettivo:** scelta tra *Dimagrimento*, *Mantenimento* e *Massa Muscolare*.
+
+  ![Selezione tipo obiettivo](assets/screenshots/07_onboarding_dropdown_obiettivo.png)
+
+* **Selezione livello di attività:** scala dal profilo *Sedentario* fino a *Molto Attivo*.
+
+  ![Selezione livello di attività](assets/screenshots/08_onboarding_dropdown_attivita.png)
+
+---
+
+### 11.3 Dashboard Home — Monitoraggio Calorie e Pasti
+
+* **Riepilogo giornaliero calorie e macronutrienti:** anelli di avanzamento rispetto ai target quotidiani (Calorie, Proteine, Carboidrati, Grassi) con navigazione per data.
+
+  ![Dashboard riepilogo giornaliero macro](assets/screenshots/09_home_riepilogo_macro.png)
+
+* **Ripartizione per fascia oraria:** suddivisione dettagliata di calorie e macro per *Colazione*, *Pranzo*, *Cena* e *Spuntino*.
+
+  ![Dashboard ripartizione per fascia](assets/screenshots/10_home_ripartizione_fascia.png)
+
+* **Elenco pasti registrati (*I Tuoi Pasti*):** riepilogo espandibile dei pasti salvati nella giornata divisi per categoria.
+
+  ![Dashboard lista pasti](assets/screenshots/11_home_lista_pasti.png)
+
+---
+
+### 11.4 Profilo Utente — Gestione Dati, Allergie e Preferenze
+
+* **Dati fisiologici:** visualizzazione e aggiornamento di età, altezza, peso, sesso e livello di attività.
+
+  ![Profilo dati fisiologici](assets/screenshots/12_profilo_dati_fisiologici.png)
+
+* **Obiettivo nutrizionale, allergie e restrizioni alimentari:** modifica degli obiettivi e inserimento di allergie/restrizioni (vincolanti per l'agente Nutrizionista) con ricalcolo automatico della dieta.
+
+  ![Profilo obiettivo, allergie e restrizioni](assets/screenshots/13_profilo_obiettivo_allergie.png)
+
+* **Preferenze di allenamento e Logout:** impostazione di durata e stile di allenamento preferito e pulsante di disconnessione.
+
+  ![Profilo preferenze allenamento e logout](assets/screenshots/14_profilo_preferenze_logout.png)
+
+---
+
+### 11.5 Sezione Nutrition — Chat Nutrizionista e Scanner Alimenti
+
+#### Scanner Alimenti (Barcode OpenFoodFacts e Vision AI)
+
+* **Vista iniziale Nutrition:** accesso allo *Scanner Alimenti* e chat con **Lumina Nutritionist**, completa di prompt rapidi suggeriti (*Calcola macronutrienti*, *Idee per cena*, *Idratazione*).
+
+  ![Sezione Nutrition iniziale](assets/screenshots/15_nutrition_chat_iniziale.png)
+
+* **Configurazione analisi pasto:** modale per impostare categoria, grammatura (g) ed eventuale codice a barre manuale (con priorità sullo scan automatico).
+
+  ![Modale configurazione analisi pasto](assets/screenshots/16_scanner_modale_analisi.png)
+
+* **Scelta della categoria pasto:** selezione tra *Colazione*, *Pranzo*, *Cena* e *Spuntino*.
+
+  ![Selezione categoria pasto nello scanner](assets/screenshots/17_scanner_scelta_categoria.png)
+
+* **Analisi in corso:** stato di elaborazione durante il riconoscimento del prodotto/piatto e il calcolo dei macronutrienti.
+
+  ![Analisi pasto in corso](assets/screenshots/18_scanner_caricamento.png)
+
+* **Risultato via Barcode (OpenFoodFacts):** riconoscimento deterministico del prodotto (*Gocciole classiche Pavesi*) con macro scalati sulla grammatura, salvataggio automatico nei macro odierni e consiglio contestuale.
+
+  ![Risultato scanner tramite OpenFoodFacts](assets/screenshots/19_scanner_risultato_barcode.png)
+
+* **Risultato via Vision AI (stima visiva):** riconoscimento del piatto da foto (*Lasagne alla bolognese*) con stima dei valori nutrizionali, registrazione automatica e suggerimento nutrizionale.
+
+  ![Risultato scanner tramite Vision AI](assets/screenshots/20_scanner_risultato_vision.png)
+
+#### Chat Nutrizionista (RAG e Human-in-the-Loop Ricerca Web)
+
+* **Proposta ricetta da Knowledge Base (RAG):** risposta a *"Consigliami cosa mangiare per cena"* con tabella dettagliata di ingredienti, quantità, calorie e macronutrienti (*Pollo alla griglia con quinoa e verdure miste*).
+
+  ![Proposta ricetta Nutrizionista con tabella macro](assets/screenshots/21_nutrition_proposta_ricetta_tabella.png)
+
+* **Procedimento e conferma ricerca online:** istruzioni passo-passo e prompt human-in-the-loop con pulsanti rapidi (*Sì, cerca online* / *No, grazie*) per autorizzare la ricerca web di ricette aggiuntive.
+
+  ![Procedimento ricetta e conferma ricerca online](assets/screenshots/22_nutrition_proposta_ricetta_conferma_web.png)
+
+---
+
+### 11.6 Sezione Coach — Lumina Coach e Gestione Schede
+
+* **Vista iniziale Coach:** interfaccia conversazionale con **Lumina Coach**, suggerimenti rapidi (*Scheda settimanale*, *Allenamento oggi*, *Recovery*) e sezione dedicata alle schede salvate.
+
+  ![Sezione Coach iniziale](assets/screenshots/23_coach_chat_iniziale.png)
+
+* **Proposta piano settimanale:** generazione strutturata del piano multi-giorno calibrato sul tempo disponibile (60 min per sessione) con tabelle per esercizi, serie, ripetizioni e tempi di recupero.
+
+  ![Proposta piano settimanale del Coach](assets/screenshots/24_coach_proposta_piano_settimanale.png)
+
+* **Visualizzazione scheda salvata:** scheda salvata nel profilo utente (*Scheda gambe - Ipertrofia + dimagrimento*, 12 esercizi) nella sezione *Le Tue Schede di Allenamento*.
+
+  ![Scheda di allenamento salvata nel profilo](assets/screenshots/25_coach_scheda_salvata.png)
+
+* **Modifica manuale della scheda:** editor per modificare nome esercizio, gruppo muscolare, set, ripetizioni e recupero, aggiungere nuovi esercizi, rimuoverne o salvare le modifiche.
+
+  ![Editor manuale scheda di allenamento](assets/screenshots/26_coach_modifica_scheda.png)
 
 ---
 

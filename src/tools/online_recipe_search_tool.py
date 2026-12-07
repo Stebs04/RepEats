@@ -9,8 +9,9 @@ suggerire all'utente ricette concrete e contestualizzate.
 Author: Stefano Bellan (20054330)
 """
 
-# Client HTTP per interrogare il motore di ricerca
+# Client HTTP per interrogare i motori e siti di ricette
 import requests
+from urllib.parse import quote_plus
 # Parser per estrarre i risultati dalla pagina HTML restituita
 from bs4 import BeautifulSoup
 # Espressioni regolari per ripulire la query di fallback
@@ -21,14 +22,16 @@ import re
 _SEARCH_URL = "https://html.duckduckgo.com/html/"
 
 # Numero massimo di risultati da riportare all'agente per non appesantire il contesto.
-_MAX_RESULTS = 8
+_MAX_RESULTS = 5
 
 # Minimo di risultati sotto il quale ritentiamo con query progressivamente più larghe.
 _MIN_RESULTS = 3
 
 
-# Un User-Agent da browser è necessario perché l'endpoint HTML rifiuta i client anonimi
-_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) RepEats Recipe Search"}
+# Un User-Agent browser completo riduce i blocchi anti-bot dai siti di ricette
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+}
 
 # Istruzione secca allegata a ogni esito senza risultati: il modello debole, lasciato
 # libero, rimanda l'utente a cercare da solo ('Prova a cercare su GialloZafferano...').
@@ -120,6 +123,66 @@ def _build_fallback_queries(raw_query: str) -> list:
     return fallbacks
 
 
+def _fetch_giallozafferano(query: str) -> list:
+    """
+    Interroga direttamente la ricerca interna di GialloZafferano.
+    Usato come sorgente affidabile quando DuckDuckGo risponde con challenge anti-bot (202).
+    """
+    q = _extract_keywords(query) or _simplify_query(query)
+    if not q:
+        return []
+    url = f"https://www.giallozafferano.it/ricerca-ricette/{quote_plus(q)}/"
+    response = requests.get(url, headers=_HEADERS, timeout=10)
+    if response.status_code != 200:
+        return []
+    response.encoding = "utf-8"
+    soup = BeautifulSoup(response.text, "html.parser")
+    risultati = []
+    for card in soup.select("article.gz-card")[:_MAX_RESULTS]:
+        title_el = card.select_one(".gz-title")
+        link_el = card.select_one(".gz-title a[href]") or card.select_one("a[href]")
+        if not title_el or not link_el:
+            continue
+        titolo = title_el.get_text(" ", strip=True)
+        link = link_el.get("href", "")
+        if not titolo or not link.startswith("http"):
+            continue
+        desc_el = card.select_one(".gz-description")
+        snippet = desc_el.get_text(" ", strip=True)[:120] if desc_el else ""
+        blocco = f"\n- [{titolo}]({link})"
+        if snippet:
+            blocco += f"\n  {snippet}"
+        risultati.append(blocco)
+    return risultati
+
+
+def _fetch_cookist(query: str) -> list:
+    """
+    Interroga direttamente la ricerca interna di Cookist.
+    """
+    q = _extract_keywords(query) or _simplify_query(query)
+    if not q:
+        return []
+    url = f"https://www.cookist.it/?s={quote_plus(q)}"
+    response = requests.get(url, headers=_HEADERS, timeout=10)
+    if response.status_code != 200:
+        return []
+    response.encoding = "utf-8"
+    soup = BeautifulSoup(response.text, "html.parser")
+    risultati = []
+    for card in soup.select("div.article-card")[:_MAX_RESULTS]:
+        title_el = card.select_one(".article-card__title")
+        link_el = card.select_one("a.article-card__title[href]") or card.select_one("a[href]")
+        if not title_el or not link_el:
+            continue
+        titolo = title_el.get_text(" ", strip=True)
+        link = link_el.get("href", "")
+        if not titolo or not link.startswith("http"):
+            continue
+        risultati.append(f"\n- [{titolo}]({link})")
+    return risultati
+
+
 def _fetch_results(query: str) -> list:
     """
     Interroga il motore e restituisce la lista dei blocchi-risultato formattati.
@@ -128,6 +191,9 @@ def _fetch_results(query: str) -> list:
     """
     # Chiamata bloccante con timeout per non incastrare l'agente in attese indefinite
     response = requests.post(_SEARCH_URL, data={"q": query}, headers=_HEADERS, timeout=10)
+    # 202 = challenge anti-bot DuckDuckGo: degradiamo subito ai siti di ricette diretti
+    if response.status_code == 202:
+        return []
     response.raise_for_status()
     # Forziamo UTF-8: l'endpoint non sempre dichiara la codifica e requests
     # ripiegherebbe su latin-1, corrompendo le lettere accentate italiane.
@@ -150,7 +216,7 @@ def _fetch_results(query: str) -> list:
 
         # Lo snippet è opzionale: quando presente riporta gli ingredienti o la descrizione
         snippet_tag = result.select_one(".result__snippet")
-        snippet = snippet_tag.get_text(" ", strip=True) if snippet_tag else ""
+        snippet = snippet_tag.get_text(" ", strip=True)[:120] if snippet_tag else ""
 
         # Formato con link markdown pronto all'uso: l'agente può copiarlo direttamente
         blocco = f"\n- [{titolo}]({link})"
@@ -199,8 +265,16 @@ def search_online_recipes(query: str) -> str:
     try:
         risultati = _fetch_results(web_query)
 
-        # Se i risultati sono insufficienti, ritentiamo con query progressivamente
-        # più larghe fino a raggiungere il minimo richiesto.
+        # Fallback diretto ai siti italiani di ricette (affidabile anche se DuckDuckGo blocca)
+        if len(risultati) < _MIN_RESULTS:
+            for fetcher in (_fetch_giallozafferano, _fetch_cookist):
+                for blocco in fetcher(query):
+                    risultati.append(blocco)
+                risultati = _deduplicate(risultati)
+                if len(risultati) >= _MIN_RESULTS:
+                    break
+
+        # Se ancora insufficienti, ritentiamo con query progressivamente più larghe
         if len(risultati) < _MIN_RESULTS:
             for fallback_query in _build_fallback_queries(query):
                 for blocco in _fetch_results(fallback_query):

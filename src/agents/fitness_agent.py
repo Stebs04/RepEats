@@ -194,9 +194,10 @@ def get_pt_agent(user_context: str, knowledge_base: Knowledge, user_data: dict, 
     pt_agent = Agent(
         name="personaltrainer",
         role="Personal Trainer specializzato in programmazione dell'allenamento, esercizi, recupero muscolare e motivazione sportiva.",
-        # Chat testuale con tool di salvataggio scheda: 70b ha tool-calling molto più
-        # affidabile di scout su Groq (scout genera spesso tool_use_failed 400). No vision qui.
-        model=Groq(id="llama-3.3-70b-versatile", max_tokens=800, temperature=0.3),
+        # Chat testuale con tool di salvataggio scheda: openai/gpt-oss-120b sostituisce
+        # llama-3.3-70b-versatile (deprecato su Groq). reasoning_effort="low" contiene
+        # i token di ragionamento; max_tokens=2200 evita il troncamento dei piani settimanali.
+        model=Groq(id="openai/gpt-oss-120b", max_tokens=2200, temperature=0.3, request_params={"reasoning_effort": "low"}),
         knowledge=knowledge_base,
         # Modalità RAG eager: iniezione deterministica del contesto informativo per bypassare
         # le fluttuazioni stocastiche nella chiamata autonoma degli strumenti di ricerca.

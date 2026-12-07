@@ -203,9 +203,9 @@ def get_orchestrator(user_data: dict, macros: dict, daily_targets: dict, breakdo
     return Team(
         name="repeats_team",
         mode=TeamMode.route,
-        # Router chat testuale: 70b instrada in modo più affidabile di scout (tool-calling).
-        # max_tokens basso: il router deve solo delegare, non generare testo (taglia token).
-        model=Groq(id="llama-3.3-70b-versatile", max_tokens=150, temperature=0.1),
+        # Router chat testuale: openai/gpt-oss-120b sostituisce llama-3.3-70b-versatile (deprecato).
+        # reasoning_effort="low" e max_tokens=400 evitano che il reasoning esaurisca il budget prima della delega.
+        model=Groq(id="openai/gpt-oss-120b", max_tokens=400, temperature=0.1, request_params={"reasoning_effort": "low"}),
         members=active_members,
         instructions=instructions,
         markdown=True,

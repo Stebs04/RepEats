@@ -19,11 +19,11 @@ from src.tools.openfoodfacts_tool import get_product_info_by_barcode
 from src.tools.online_recipe_search_tool import search_online_recipes as _search_online_recipes
 
 
-# Tetto rigido sui risultati della ricerca web iniettati nel contesto Groq: gli snippet
-# di 8 ricette possono sforare il limite TPM (12k) del modello. Cap a 1000 caratteri.
+# Tetto rigido sui risultati della ricerca web iniettati nel contesto Groq:
+# manteniamo tutti i link delle 3+ ricette senza sforare il limite TPM (8k). Cap a 1600 caratteri.
 def search_online_recipes(query: str) -> str:
     """Cerca ricette reali sul web. Parametro: query (stringa). Ritorna testo formattato."""
-    return _search_online_recipes(query)[:1000]
+    return _search_online_recipes(query)[:1600]
 # Strumenti di Pydantic per definire e validare lo schema dei dati in uscita
 from pydantic import BaseModel, Field
 
@@ -62,7 +62,7 @@ class NutritionistAgent(Agent):
     """
     
     # Inizializza l'agente impostando di default il modello LLM preferito
-    def __init__(self, model_id: str = "gemini-3.5-flash"):
+    def __init__(self, model_id: str = "gemini-3.5-flash-lite"):
         """
         Configura l'agente caricando le direttive operative e di sicurezza.
         
@@ -119,10 +119,9 @@ class ConversationalNutritionistAgent(Agent):
     Author: Stefano Bellan (20054330)
     """
 
-    # Chat testuale: llama-3.3-70b-versatile ha tool-calling molto più affidabile di
-    # scout su Groq (scout genera spesso tool_use_failed 400 sulla ricerca ricette).
-    # No vision qui, quindi il downgrade di scout non toglie nulla.
-    def __init__(self, model_id: str = "llama-3.3-70b-versatile", user_context: str = "", allergies: str = "", dietary_preferences: str = "", knowledge=None, enable_search: bool = False):
+    # Chat testuale: openai/gpt-oss-120b sostituisce llama-3.3-70b-versatile (deprecato su Groq)
+    # e supporta il tool-calling in modo affidabile (ricerca ricette online, KB).
+    def __init__(self, model_id: str = "openai/gpt-oss-120b", user_context: str = "", allergies: str = "", dietary_preferences: str = "", knowledge=None, enable_search: bool = False):
         # Incorporiamo eventuali allergie o scelte dietetiche direttamente come direttive per il modello
         allergies_txt = allergies.strip() if allergies else "Nessuna allergia dichiarata"
         dietary_txt = dietary_preferences.strip() if dietary_preferences else "Nessuna restrizione dichiarata"
@@ -209,7 +208,7 @@ class ConversationalNutritionistAgent(Agent):
         super().__init__(
             name="nutrizionista",
             role="Nutrizionista esperto in consigli alimentari, creazione di piani alimentari personalizzati, suggerimento ricette e gestione dei macronutrienti.",
-            model=Groq(id=model_id, max_tokens=800, temperature=0.3),
+            model=Groq(id=model_id, max_tokens=1800, temperature=0.3, request_params={"reasoning_effort": "low"}),
             description="Esperto in consigli alimentari discorsivi, creazione di menu e gestione dinamica dei macronutrienti.",
             tools=[search_online_recipes] if enable_search else [],
             instructions=instructions,
@@ -230,7 +229,7 @@ class VisionNutritionistAgent(Agent):
     Author: Stefano Bellan (20054330)
     """
 
-    def __init__(self, model_id: str = "gemini-3.5-flash", with_barcode_tool: bool = True):
+    def __init__(self, model_id: str = "gemini-3.5-flash-lite", with_barcode_tool: bool = True):
         """
         Inizializza l'agente vision con o senza le funzionalità di ricerca per codice a barre.
         
